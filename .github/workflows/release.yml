@@ -4,7 +4,12 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch: # 手動トリガーも許可（テスト用）
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional existing stable tag to recover/publish
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -14,17 +19,79 @@ env:
   BIN_NAME: termrain
 
 jobs:
+  resolve-release:
+    name: resolve release source
+    runs-on: ubuntu-latest
+    outputs:
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      version: ${{ steps.resolve.outputs.version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      commit: ${{ steps.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Validate and resolve release source
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_REF: ${{ github.ref }}
+          PUSH_REF_NAME: ${{ github.ref_name }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$REQUESTED_TAG" ]]; then
+            if [[ ! "$REQUESTED_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "release_tag must be exactly a stable vMAJOR.MINOR.PATCH tag" >&2
+              exit 1
+            fi
+            git fetch --no-tags origin "refs/tags/${REQUESTED_TAG}:refs/tags/${REQUESTED_TAG}"
+            if ! commit="$(git rev-parse --verify "refs/tags/${REQUESTED_TAG}^{commit}")"; then
+              echo "release_tag does not resolve to a commit" >&2
+              exit 1
+            fi
+            version="${REQUESTED_TAG#v}"
+            package_version="$(git show "${REQUESTED_TAG}:Cargo.toml" | python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["package"]["version"])')"
+            if [[ "$package_version" != "$version" ]]; then
+              echo "Tag version $version does not match Cargo.toml package version $package_version" >&2
+              exit 1
+            fi
+            echo "checkout_ref=$commit" >> "$GITHUB_OUTPUT"
+            echo "version=$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "release_tag=$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
+            echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          elif [[ "$EVENT_NAME" == "push" && "$PUSH_REF" == refs/tags/* ]]; then
+            commit="$(git rev-parse --verify 'HEAD^{commit}')"
+            echo "checkout_ref=$commit" >> "$GITHUB_OUTPUT"
+            echo "version=$PUSH_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "release_tag=$PUSH_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          else
+            echo "checkout_ref=$PUSH_REF" >> "$GITHUB_OUTPUT"
+            echo "version=manual-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "release_tag=" >> "$GITHUB_OUTPUT"
+            echo "commit=$(git rev-parse --verify 'HEAD^{commit}')" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    needs: resolve-release
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14            # Apple Silicon ランナー (ネイティブ)
+          - os: macos-15            # Apple Silicon ランナー (ネイティブ)
             target: aarch64-apple-darwin
             archive: tar.gz
-          - os: macos-14            # macos-13 のキューが混むので、Apple Silicon で cross-compile
+          - os: macos-15            # Apple Silicon で cross-compile
             target: x86_64-apple-darwin
             archive: tar.gz
           - os: ubuntu-latest
@@ -35,6 +102,8 @@ jobs:
             archive: zip
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve-release.outputs.checkout_ref }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -47,24 +116,16 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Resolve version
-        id: ver
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "version=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=manual-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          VERSION: ${{ needs.resolve-release.outputs.version }}
         run: |
           # Homebrew Formula が `bin.install "termrain"` 一発で済むよう、
           # アーカイブのトップに binary とドキュメントを直接置く
           # (サブディレクトリで包まない)
-          name="${BIN_NAME}-${{ steps.ver.outputs.version }}-${{ matrix.target }}"
+          name="${BIN_NAME}-${VERSION}-${{ matrix.target }}"
           mkdir staging
           cp "target/${{ matrix.target }}/release/${BIN_NAME}" staging/
           cp README.md README.ja.md LICENSE staging/ 2>/dev/null || true
@@ -74,8 +135,10 @@ jobs:
       - name: Package (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve-release.outputs.version }}
         run: |
-          $name = "${env:BIN_NAME}-${{ steps.ver.outputs.version }}-${{ matrix.target }}"
+          $name = "${env:BIN_NAME}-${env:VERSION}-${{ matrix.target }}"
           New-Item -ItemType Directory -Path "staging" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${env:BIN_NAME}.exe" "staging/"
           if (Test-Path README.md)    { Copy-Item README.md staging/ }
@@ -93,16 +156,17 @@ jobs:
             ${{ env.BIN_NAME }}-*.tar.gz.sha256
             ${{ env.BIN_NAME }}-*.zip
             ${{ env.BIN_NAME }}-*.zip.sha256
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   release:
     name: publish release
-    needs: build
+    needs: [resolve-release, build]
     runs-on: ubuntu-latest
-    # tag push の時だけリリース化（workflow_dispatch では artifact だけ作ってリリース化はスキップ）
-    if: startsWith(github.ref, 'refs/tags/')
+    if: needs.resolve-release.outputs.publish == 'true'
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve-release.outputs.checkout_ref }}
 
       - name: Download all artifacts
         uses: actions/download-artifact@v8
@@ -116,20 +180,50 @@ jobs:
           find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" -o -name "*.sha256" \) -exec cp {} release/ \;
           ls -la release/
 
+      - name: Verify release tag and artifacts
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.release_tag }}
+          RELEASE_COMMIT: ${{ needs.resolve-release.outputs.commit }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          tag_commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          if [[ "$tag_commit" != "$RELEASE_COMMIT" ]]; then
+            echo "Remote tag $RELEASE_TAG now resolves to $tag_commit, expected $RELEASE_COMMIT" >&2
+            exit 1
+          fi
+
+          targets=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu)
+          for target in "${targets[@]}"; do
+            archive="termrain-${VERSION}-${target}.tar.gz"
+            test -f "release/$archive"
+            test -f "release/$archive.sha256"
+            (cd release && sha256sum -c "$archive.sha256")
+          done
+          archive="termrain-${VERSION}-x86_64-pc-windows-msvc.zip"
+          test -f "release/$archive"
+          test -f "release/$archive.sha256"
+          (cd release && sha256sum -c "$archive.sha256")
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ needs.resolve-release.outputs.release_tag }}
           files: release/*
           draft: false
           generate_release_notes: true
 
   update-homebrew:
     name: update homebrew formula
-    needs: release
+    needs: [resolve-release, release]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
+    if: needs.resolve-release.outputs.publish == 'true'
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve-release.outputs.checkout_ref }}
 
       - name: Download all artifacts
         uses: actions/download-artifact@v8
@@ -139,5 +233,5 @@ jobs:
       - name: Update formula
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          VERSION: ${{ github.ref_name }}
+          VERSION: ${{ needs.resolve-release.outputs.release_tag }}
         run: python3 .github/scripts/update_homebrew.py
