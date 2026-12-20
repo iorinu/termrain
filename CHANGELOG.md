@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-20
+
+### Changed
+- Refresh dependencies in PR #33, including `ezu` 0.15 and
+  `ratatui-image` 12.
+- Update audited transitive dependencies `quinn-proto`, `quinn-udp`,
+  `rustls-webpki`, `url`, `webpki-root-certs`, and `serde_json` with fixes.
+
 ## [0.5.1] - 2026-10-19
 
 ### Fixed
@@ -170,7 +178,8 @@ Initial public release.
 - Bilingual README (`README.md` / `README.ja.md`), MIT LICENSE, and a
   main-screen screenshot in `docs/screenshots/main.png`.
 
-[Unreleased]: https://github.com/iorinu/termrain/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/iorinu/termrain/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/iorinu/termrain/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/iorinu/termrain/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/iorinu/termrain/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/iorinu/termrain/compare/v0.3.4...v0.4.0
