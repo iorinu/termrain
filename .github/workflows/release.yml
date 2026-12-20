@@ -60,24 +60,30 @@ jobs:
               echo "Tag version $version does not match Cargo.toml package version $package_version" >&2
               exit 1
             fi
-            echo "checkout_ref=$commit" >> "$GITHUB_OUTPUT"
-            echo "version=$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-            echo "release_tag=$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
-            echo "commit=$commit" >> "$GITHUB_OUTPUT"
+            {
+              echo "checkout_ref=$commit"
+              echo "version=$REQUESTED_TAG"
+              echo "publish=true"
+              echo "release_tag=$REQUESTED_TAG"
+              echo "commit=$commit"
+            } >> "$GITHUB_OUTPUT"
           elif [[ "$EVENT_NAME" == "push" && "$PUSH_REF" == refs/tags/* ]]; then
             commit="$(git rev-parse --verify 'HEAD^{commit}')"
-            echo "checkout_ref=$commit" >> "$GITHUB_OUTPUT"
-            echo "version=$PUSH_REF_NAME" >> "$GITHUB_OUTPUT"
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-            echo "release_tag=$PUSH_REF_NAME" >> "$GITHUB_OUTPUT"
-            echo "commit=$commit" >> "$GITHUB_OUTPUT"
+            {
+              echo "checkout_ref=$commit"
+              echo "version=$PUSH_REF_NAME"
+              echo "publish=true"
+              echo "release_tag=$PUSH_REF_NAME"
+              echo "commit=$commit"
+            } >> "$GITHUB_OUTPUT"
           else
-            echo "checkout_ref=$PUSH_REF" >> "$GITHUB_OUTPUT"
-            echo "version=manual-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "release_tag=" >> "$GITHUB_OUTPUT"
-            echo "commit=$(git rev-parse --verify 'HEAD^{commit}')" >> "$GITHUB_OUTPUT"
+            {
+              echo "checkout_ref=$PUSH_REF"
+              echo "version=manual-$(git rev-parse --short HEAD)"
+              echo "publish=false"
+              echo "release_tag="
+              echo "commit=$(git rev-parse --verify 'HEAD^{commit}')"
+            } >> "$GITHUB_OUTPUT"
           fi
 
   build:
