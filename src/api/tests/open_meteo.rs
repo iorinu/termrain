@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::radar_view::{TileLayer, ViewBounds};
 use crate::api::test_support::counting_proxy_client;
 use crate::api::{WeatherIcon, WeatherProvider};
 use crate::config::MapStyle;
@@ -239,20 +240,25 @@ fn corrupt_rainviewer_image_cannot_be_decoded() {
 fn composite_image_has_expected_size_and_user_marker() {
     let image = build_composite_image_rv(
         1.0,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        -45.0,
-        45.0,
-        -45.0,
-        45.0,
-        0.0,
-        0.0,
-        &std::collections::HashMap::new(),
-        &std::collections::HashMap::new(),
+        &ViewBounds {
+            lon_w: -45.0,
+            lon_e: 45.0,
+            lat_s: -45.0,
+            lat_n: 45.0,
+        },
+        (0.0, 0.0),
+        TileLayer {
+            z: 1,
+            cx: 1,
+            cy: 1,
+            tiles: &std::collections::HashMap::new(),
+        },
+        TileLayer {
+            z: 1,
+            cx: 1,
+            cy: 1,
+            tiles: &std::collections::HashMap::new(),
+        },
     )
     .unwrap()
     .to_rgba8();
@@ -284,20 +290,25 @@ fn composites_a_semitransparent_radar_tile_over_a_map_tile() {
 
     let image = build_composite_image_rv(
         1.0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        -90.0,
-        90.0,
-        -45.0,
-        45.0,
-        0.0,
-        0.0,
-        &map_images,
-        &radar_images,
+        &ViewBounds {
+            lon_w: -90.0,
+            lon_e: 90.0,
+            lat_s: -45.0,
+            lat_n: 45.0,
+        },
+        (0.0, 0.0),
+        TileLayer {
+            z: 0,
+            cx: 0,
+            cy: 0,
+            tiles: &map_images,
+        },
+        TileLayer {
+            z: 0,
+            cx: 0,
+            cy: 0,
+            tiles: &radar_images,
+        },
     )
     .unwrap()
     .to_rgba8();
@@ -306,4 +317,29 @@ fn composites_a_semitransparent_radar_tile_over_a_map_tile() {
         image.get_pixel(100, 100),
         &image::Rgba([255, 114, 114, 255])
     );
+}
+
+#[test]
+fn picks_rainviewer_frames_relative_to_the_latest_past_frame() {
+    let frame = |time: i64| RvFrame {
+        time,
+        path: format!("/{time}"),
+    };
+    let radar = RvRadar {
+        past: vec![frame(1), frame(2), frame(3)],
+        nowcast: vec![frame(4)],
+    };
+    let pick = |offset| pick_rainviewer_frame(&radar, offset).unwrap().time;
+    assert_eq!(pick(0), 3);
+    assert_eq!(pick(-1), 2);
+    assert_eq!(pick(1), 4);
+    // 範囲外は両端にクランプ（循環しない）
+    assert_eq!(pick(-10), 1);
+    assert_eq!(pick(10), 4);
+
+    let empty = RvRadar {
+        past: Vec::new(),
+        nowcast: Vec::new(),
+    };
+    assert!(pick_rainviewer_frame(&empty, 0).is_err());
 }

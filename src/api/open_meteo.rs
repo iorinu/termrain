@@ -9,8 +9,10 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::jma::{
-    blend, draw_cross, draw_legend_bar, lonlat_to_tile, sample_bilinear, tile_to_lonlat,
+use super::jma::{blend, lonlat_to_tile, sample_bilinear};
+use super::radar_view::{
+    TileLayer, TileOffset, ViewBounds, clamp_aspect, compose_radar_image, fetch_tiles_around,
+    map_tile_or_warn,
 };
 use super::{CurrentWeather, DailyPoint, HourlyPoint, RadarGrid, WeatherIcon, WeatherProvider};
 
@@ -395,7 +397,7 @@ impl WeatherProvider for OpenMeteo {
         // 地図タイル取得前にキーを検証し、未認証のCARTOアクセスを発生させない。
         super::ensure_map_tile_access(style, carto_api_key.as_deref(), language)?;
 
-        let aspect = aspect.clamp(1.0, 2.4);
+        let aspect = clamp_aspect(aspect);
         // 雨雲: RainViewer のタイル画像 (世界対応・無料・レート制限ゆるい)
         // 地図: OpenFreeMap Liberty / OpenStreetMap / CARTO Voyager (世界対応)
         // Open-Meteo の多地点 precipitation は無料枠のレート制限がきつくて
@@ -406,17 +408,7 @@ impl WeatherProvider for OpenMeteo {
         let radar_z = rainviewer_zoom(zoom);
         let (_, mcx, mcy) = lonlat_to_tile(lon, lat, map_z);
         let (_, rcx, rcy) = lonlat_to_tile(lon, lat, radar_z);
-
-        // view 範囲 = map_z タイル1枚分の地理サイズ（ユーザー位置を中央に）
-        let (lat_n_c, lon_w_c) = tile_to_lonlat(map_z, mcx, mcy);
-        let (lat_s_c, lon_e_c) = tile_to_lonlat(map_z, mcx + 1, mcy + 1);
-        // 横方向はアスペクト比のぶんだけ view を広げる（縦はタイル1枚分のまま）
-        let half_lon = (lon_e_c - lon_w_c) / 2.0 * aspect;
-        let half_lat = (lat_n_c - lat_s_c) / 2.0;
-        let view_lon_w = lon - half_lon;
-        let view_lon_e = lon + half_lon;
-        let view_lat_s = lat - half_lat;
-        let view_lat_n = lat + half_lat;
+        let view = ViewBounds::around(lat, lon, map_z, aspect);
 
         // ---- RainViewer の利用可能フレーム一覧と地図タイルを並列取得 ----
         // RainViewer のインデックス JSON は ~数KB の軽いリクエスト。
@@ -426,116 +418,18 @@ impl WeatherProvider for OpenMeteo {
             .client
             .get("https://api.rainviewer.com/public/weather-maps.json")
             .send();
-
-        let mut map_fetches = Vec::with_capacity(15);
-        for dy in -1i32..=1 {
-            for dx in -2i32..=2 {
-                let tx = mcx as i32 + dx;
-                let ty = mcy as i32 + dy;
-                if tx < 0 || ty < 0 {
-                    continue;
-                }
-                let tx = tx as u32;
-                let ty = ty as u32;
-                map_fetches.push(async move {
-                    let g = match self.fetch_map_image(map_z, tx, ty).await {
-                        Ok(image) => Some(image),
-                        Err(error) => {
-                            tracing::warn!(
-                                "背景地図タイル取得失敗 style={:?} z={} x={} y={}: {error:#}",
-                                *self.map_style.lock().unwrap(),
-                                map_z,
-                                tx,
-                                ty
-                            );
-                            None
-                        }
-                    };
-                    ((dx, dy), g)
-                });
-            }
-        }
-
-        let (index_resp, map_results) =
-            tokio::join!(index_fut, futures::future::join_all(map_fetches));
+        let map_tiles_fut = fetch_tiles_around(mcx, mcy, move |x, y| async move {
+            let result = self.fetch_map_image(map_z, x, y).await;
+            map_tile_or_warn(result, &self.map_style, map_z, x, y)
+        });
+        let (index_resp, map_imgs) = tokio::join!(index_fut, map_tiles_fut);
         let index: RvIndex = index_resp?.error_for_status()?.json().await?;
 
-        // time_offset でフレーム選択
-        //   0  → past の最新（=現在の雨雲）
-        //   -N → past の N 個前
-        //   +N → nowcast の N-1 番目
-        //
-        // RainViewer 無料枠は past のみで未来予測がない（nowcast = 0）ことが多いので、
-        // アプリの再生ループ範囲(-6〜+12)に対してフレーム数が足りない。
-        // 範囲外は端にクランプする（=再生は最新まで進んで、loop 巻き戻しで一度だけ過去に戻る）。
-        // modulo 循環は途中で時間が逆走するので避ける。
-        let mut frames = index.radar.past.clone();
-        frames.extend(index.radar.nowcast.iter().cloned());
-        let total = frames.len() as i32;
-        if total == 0 {
-            anyhow::bail!("RainViewer: no radar frames available");
-        }
-        let latest_past_idx = index.radar.past.len().saturating_sub(1) as i32;
-        let pick_idx = (latest_past_idx + time_offset).clamp(0, total - 1) as usize;
-        let frame = &frames[pick_idx];
-
-        // ---- RainViewer の雨雲タイルを並列取得 ----
-        // color=2 (Universal Blue) は JMA に近い青系の配色
-        // options="1_1" = smoothed + with snow
-        //
-        // 地図と違って radar_z は 7 固定（1タイル ~80km）なので、view (~5-20km) は
-        // 通常 radar タイル 1 枚に収まる。view が radar タイル境界を跨ぐときだけ
-        // 最大 4 枚必要になる。view の四隅から含まれるタイル範囲を計算して
-        // その範囲だけフェッチする（5x3=15 を盲目的に取ると 14 枚が無駄になる）。
+        let frame = pick_rainviewer_frame(&index.radar, time_offset)?;
         let tile_url_base = format!("{}{}", index.host, frame.path);
-        let color_scheme: u8 = 2;
-        let (_, rtx_w, _) = lonlat_to_tile(view_lon_w, lat, radar_z);
-        let (_, rtx_e, _) = lonlat_to_tile(view_lon_e, lat, radar_z);
-        let (_, _, rty_n) = lonlat_to_tile(lon, view_lat_n, radar_z);
-        let (_, _, rty_s) = lonlat_to_tile(lon, view_lat_s, radar_z);
-        let mut radar_fetches = Vec::new();
-        for ty in rty_n..=rty_s {
-            for tx in rtx_w..=rtx_e {
-                let dx = tx as i32 - rcx as i32;
-                let dy = ty as i32 - rcy as i32;
-                let url = format!("{tile_url_base}/256/{radar_z}/{tx}/{ty}/{color_scheme}/1_1.png");
-                let client = self.client.clone();
-                radar_fetches.push(async move {
-                    let g = match fetch_radar_tile(&client, &url).await {
-                        Ok(image) => Some(image),
-                        Err(error) => {
-                            // URL はタイル座標から利用者の位置が分かるので含めない。
-                            // 原因の切り分け用に HTTP ステータスだけを記録する。
-                            let status = error
-                                .downcast_ref::<reqwest::Error>()
-                                .and_then(reqwest::Error::status);
-                            tracing::warn!(
-                                ?status,
-                                dx,
-                                dy,
-                                "RainViewer タイル取得またはデコード失敗; tile skipped"
-                            );
-                            None
-                        }
-                    };
-                    ((dx, dy), g)
-                });
-            }
-        }
-        let radar_results = futures::future::join_all(radar_fetches).await;
-
-        let mut map_imgs: HashMap<(i32, i32), Arc<image::RgbaImage>> = HashMap::new();
-        for ((dx, dy), maybe) in map_results {
-            if let Some(g) = maybe {
-                map_imgs.insert((dx, dy), g);
-            }
-        }
-        let mut radar_imgs: HashMap<(i32, i32), Arc<image::RgbaImage>> = HashMap::new();
-        for ((dx, dy), maybe) in radar_results {
-            if let Some(g) = maybe {
-                radar_imgs.insert((dx, dy), g);
-            }
-        }
+        let radar_imgs = self
+            .fetch_rainviewer_tiles(&tile_url_base, radar_z, (rcx, rcy), &view, (lon, lat))
+            .await;
 
         let observed_at = chrono::DateTime::from_timestamp(frame.time, 0)
             .map(|dt| dt.with_timezone(&Local))
@@ -549,20 +443,20 @@ impl WeatherProvider for OpenMeteo {
 
         let composite_image = build_composite_image_rv(
             aspect,
-            map_z,
-            mcx,
-            mcy,
-            radar_z,
-            rcx,
-            rcy,
-            view_lon_w,
-            view_lon_e,
-            view_lat_s,
-            view_lat_n,
-            lon,
-            lat,
-            &map_imgs,
-            &radar_imgs,
+            &view,
+            (lon, lat),
+            TileLayer {
+                z: map_z,
+                cx: mcx,
+                cy: mcy,
+                tiles: &map_imgs,
+            },
+            TileLayer {
+                z: radar_z,
+                cx: rcx,
+                cy: rcy,
+                tiles: &radar_imgs,
+            },
         );
 
         Ok(RadarGrid {
@@ -571,7 +465,7 @@ impl WeatherProvider for OpenMeteo {
             data,
             map_dots: Vec::new(),
             composite_image,
-            bounds: ((view_lat_s, view_lon_w), (view_lat_n, view_lon_e)),
+            bounds: view.as_grid_bounds(),
             observed_at,
         })
     }
@@ -646,88 +540,115 @@ fn decode_rainviewer_tile(bytes: &[u8]) -> Result<image::RgbaImage> {
         .to_rgba8())
 }
 
+impl OpenMeteo {
+    /// 表示範囲 view に掛かる RainViewer の雨雲タイルだけを並列取得する。
+    ///
+    /// 地図と違って radar_z は 7 固定（1タイル ~80km）なので、view (~5-20km) は
+    /// 通常 radar タイル 1 枚に収まる。view が radar タイル境界を跨ぐときだけ
+    /// 最大 4 枚必要になる。view の四隅から含まれるタイル範囲を計算して
+    /// その範囲だけフェッチする（5x3=15 を盲目的に取ると 14 枚が無駄になる）。
+    /// 結果のキーは中心タイル `center` からの相対位置。
+    async fn fetch_rainviewer_tiles(
+        &self,
+        tile_url_base: &str,
+        radar_z: u8,
+        center: (u32, u32),
+        view: &ViewBounds,
+        user: (f64, f64),
+    ) -> HashMap<TileOffset, Arc<image::RgbaImage>> {
+        let (rcx, rcy) = center;
+        let (lon, lat) = user;
+        // color=2 (Universal Blue) は JMA に近い青系の配色
+        // options="1_1" = smoothed + with snow
+        let color_scheme: u8 = 2;
+        let (_, rtx_w, _) = lonlat_to_tile(view.lon_w, lat, radar_z);
+        let (_, rtx_e, _) = lonlat_to_tile(view.lon_e, lat, radar_z);
+        let (_, _, rty_n) = lonlat_to_tile(lon, view.lat_n, radar_z);
+        let (_, _, rty_s) = lonlat_to_tile(lon, view.lat_s, radar_z);
+        let mut radar_fetches = Vec::new();
+        for ty in rty_n..=rty_s {
+            for tx in rtx_w..=rtx_e {
+                let dx = tx as i32 - rcx as i32;
+                let dy = ty as i32 - rcy as i32;
+                let url = format!("{tile_url_base}/256/{radar_z}/{tx}/{ty}/{color_scheme}/1_1.png");
+                let client = self.client.clone();
+                radar_fetches.push(async move {
+                    let g = match fetch_radar_tile(&client, &url).await {
+                        Ok(image) => Some(image),
+                        Err(error) => {
+                            // URL はタイル座標から利用者の位置が分かるので含めない。
+                            // 原因の切り分け用に HTTP ステータスだけを記録する。
+                            let status = error
+                                .downcast_ref::<reqwest::Error>()
+                                .and_then(reqwest::Error::status);
+                            tracing::warn!(
+                                ?status,
+                                dx,
+                                dy,
+                                "RainViewer タイル取得またはデコード失敗; tile skipped"
+                            );
+                            None
+                        }
+                    };
+                    ((dx, dy), g)
+                });
+            }
+        }
+        futures::future::join_all(radar_fetches)
+            .await
+            .into_iter()
+            .filter_map(|(offset, tile)| tile.map(|tile| (offset, tile)))
+            .collect()
+    }
+}
+
+/// time_offset で表示するフレームを選ぶ。
+///   0  → past の最新（=現在の雨雲）
+///   -N → past の N 個前
+///   +N → nowcast の N-1 番目
+///
+/// RainViewer 無料枠は past のみで未来予測がない（nowcast = 0）ことが多いので、
+/// アプリの再生ループ範囲(-6〜+12)に対してフレーム数が足りない。
+/// 範囲外は端にクランプする（=再生は最新まで進んで、loop 巻き戻しで一度だけ過去に戻る）。
+/// modulo 循環は途中で時間が逆走するので避ける。
+fn pick_rainviewer_frame(radar: &RvRadar, time_offset: i32) -> Result<&RvFrame> {
+    // past の後ろに nowcast が続く 1 本の列とみなす
+    let total = (radar.past.len() + radar.nowcast.len()) as i32;
+    if total == 0 {
+        anyhow::bail!("RainViewer: no radar frames available");
+    }
+    let latest_past_idx = radar.past.len().saturating_sub(1) as i32;
+    let pick_idx = (latest_past_idx + time_offset).clamp(0, total - 1) as usize;
+    Ok(radar
+        .past
+        .iter()
+        .chain(radar.nowcast.iter())
+        .nth(pick_idx)
+        .expect("pick_idx は 0..total にクランプ済み"))
+}
+
 /// 背景地図の上に RainViewer 雨雲タイルをアルファ合成する。
-/// 各 (dx, dy) は中心タイル (cx, cy) からの相対オフセット（-2..=2 × -1..=1 の 5x3）。
 /// 地図と雨雲は別ズーム (map_z >= radar_z) の場合があるので、それぞれ別に lookup する。
-#[allow(clippy::too_many_arguments)]
 fn build_composite_image_rv(
     aspect: f64,
-    map_z: u8,
-    map_cx: u32,
-    map_cy: u32,
-    radar_z: u8,
-    radar_cx: u32,
-    radar_cy: u32,
-    view_lon_w: f64,
-    view_lon_e: f64,
-    view_lat_s: f64,
-    view_lat_n: f64,
-    user_lon: f64,
-    user_lat: f64,
-    map_imgs: &HashMap<(i32, i32), Arc<image::RgbaImage>>,
-    radar_imgs: &HashMap<(i32, i32), Arc<image::RgbaImage>>,
+    view: &ViewBounds,
+    user: (f64, f64),
+    map: TileLayer<'_, image::RgbaImage>,
+    radar: TileLayer<'_, image::RgbaImage>,
 ) -> Option<image::DynamicImage> {
-    use image::Rgba;
-
-    let out_h: u32 = 1024;
-    let out_w: u32 = ((out_h as f64 * aspect).round() as u32).clamp(1024, 2560);
-    let mut canvas = image::RgbaImage::from_pixel(out_w, out_h, Rgba([255, 255, 255, 255]));
-
-    for j in 0..out_h {
-        for i in 0..out_w {
-            let v_lon = view_lon_w + (view_lon_e - view_lon_w) * (i as f64 + 0.5) / out_w as f64;
-            let v_lat = view_lat_n - (view_lat_n - view_lat_s) * (j as f64 + 0.5) / out_h as f64;
-
-            // 地図サンプル
-            let mut base = Rgba([255, 255, 255, 255]);
-            let (_, mtx, mty) = lonlat_to_tile(v_lon, v_lat, map_z);
-            let mdx = mtx as i32 - map_cx as i32;
-            let mdy = mty as i32 - map_cy as i32;
-            if (-2..=2).contains(&mdx)
-                && (-1..=1).contains(&mdy)
-                && let Some(map) = map_imgs.get(&(mdx, mdy))
-            {
-                let (lat_n_t, lon_w_t) = tile_to_lonlat(map_z, mtx, mty);
-                let (lat_s_t, lon_e_t) = tile_to_lonlat(map_z, mtx + 1, mty + 1);
-                let fx = (v_lon - lon_w_t) / (lon_e_t - lon_w_t);
-                let fy = (lat_n_t - v_lat) / (lat_n_t - lat_s_t);
-                base = sample_bilinear(map, fx, fy);
-            }
-            // 雨雲サンプル（RainViewer は事前色付け済み RGBA タイル）
-            let (_, rtx, rty) = lonlat_to_tile(v_lon, v_lat, radar_z);
-            let rdx = rtx as i32 - radar_cx as i32;
-            let rdy = rty as i32 - radar_cy as i32;
-            if (-2..=2).contains(&rdx)
-                && (-1..=1).contains(&rdy)
-                && let Some(radar) = radar_imgs.get(&(rdx, rdy))
-            {
-                let (lat_n_t, lon_w_t) = tile_to_lonlat(radar_z, rtx, rty);
-                let (lat_s_t, lon_e_t) = tile_to_lonlat(radar_z, rtx + 1, rty + 1);
-                let fx = (v_lon - lon_w_t) / (lon_e_t - lon_w_t);
-                let fy = (lat_n_t - v_lat) / (lat_n_t - lat_s_t);
-                let pix = sample_bilinear(radar, fx, fy);
-                // RainViewer のタイルはフル不透明の領域が多く、そのまま重ねると
-                // 地図を完全に覆ってしまう。0.55 倍してから合成し、雨雲が
-                // 地図の上に半透明で乗っているように見せる。
-                let a = (pix.0[3] as f64 / 255.0) * 0.55;
-                if a > 0.0 {
-                    base.0[0] = blend(base.0[0], pix.0[0], a);
-                    base.0[1] = blend(base.0[1], pix.0[1], a);
-                    base.0[2] = blend(base.0[2], pix.0[2], a);
-                }
-            }
-            canvas.put_pixel(i, j, base);
+    compose_radar_image(aspect, view, user, map, radar, |tile, fx, fy, pixel| {
+        // RainViewer は事前色付け済み RGBA タイル
+        let pix = sample_bilinear(tile, fx, fy);
+        // RainViewer のタイルはフル不透明の領域が多く、そのまま重ねると
+        // 地図を完全に覆ってしまう。0.55 倍してから合成し、雨雲が
+        // 地図の上に半透明で乗っているように見せる。
+        let a = (pix.0[3] as f64 / 255.0) * 0.55;
+        if a > 0.0 {
+            pixel.0[0] = blend(pixel.0[0], pix.0[0], a);
+            pixel.0[1] = blend(pixel.0[1], pix.0[1], a);
+            pixel.0[2] = blend(pixel.0[2], pix.0[2], a);
         }
-    }
-
-    // ユーザー位置に黄色十字
-    let user_px = ((user_lon - view_lon_w) / (view_lon_e - view_lon_w) * out_w as f64) as i32;
-    let user_py = ((view_lat_n - user_lat) / (view_lat_n - view_lat_s) * out_h as f64) as i32;
-    draw_cross(&mut canvas, user_px, user_py, 12, Rgba([255, 220, 0, 255]));
-
-    draw_legend_bar(&mut canvas);
-
-    Some(image::DynamicImage::ImageRgba8(canvas))
+    })
 }
 
 #[cfg(test)]

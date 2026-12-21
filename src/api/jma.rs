@@ -14,6 +14,9 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use super::radar_view::{
+    TileLayer, ViewBounds, clamp_aspect, compose_radar_image, fetch_tiles_around, map_tile_or_warn,
+};
 use super::{CurrentWeather, DailyPoint, HourlyPoint, RadarGrid, WeatherIcon, WeatherProvider};
 
 /// 1 タイル分の降水量グリッド（128x128, mm/h）。
@@ -40,7 +43,7 @@ pub struct Jma {
     /// validtime をキーに含めることで、ナウキャストが更新されたら自動的に
     /// 別エントリ扱いになり、古いタイルが使い回されない。
     tile_cache: Arc<Mutex<HashMap<TileKey, Arc<TileGrid>>>>,
-    /// 地理院淡色ドット用キャッシュ（現状未使用、Brailleフォールバック用）
+    /// 地図ドット用キャッシュ（Brailleフォールバックの背景地図用）
     map_tile_cache: Arc<Mutex<HashMap<MapTileKey, Arc<MapDotGrid>>>>,
     /// JMA ナウキャスト PNG をそのまま RGBA 画像でキャッシュ（画像合成用）。
     rain_image_cache: Arc<Mutex<HashMap<TileKey, Arc<image::RgbaImage>>>>,
@@ -676,66 +679,16 @@ impl WeatherProvider for Jma {
         // 未認証のCARTOリクエストだけでなく、レーダー用の不要な通信も開始前に止める。
         super::ensure_map_tile_access(style, carto_api_key.as_deref(), language)?;
 
-        // 横方向のタイル取得範囲 (dx) は ±2 固定なので、view が
-        // はみ出さない範囲にアスペクト比をクランプする
-        let aspect = aspect.clamp(1.0, 2.4);
-        // ナウキャストのエンドポイント:
-        //   - targetTimes_N1.json : 過去・現在の実況 (basetime == validtime)
-        //   - targetTimes_N2.json : 未来予測 (basetime 共通、validtime が +5..+60 分)
-        // URL のパスは両方 "/none/" で OK。サーバが basetime/validtime の組合せから判別する。
-        #[derive(Deserialize, Clone)]
-        struct TargetTime {
-            basetime: String,
-            validtime: String,
-        }
-        let n1: Vec<TargetTime> = self
-            .client
-            .get("https://www.jma.go.jp/bosai/jmatile/data/nowc/targetTimes_N1.json")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        if n1.is_empty() {
-            anyhow::bail!("ナウキャスト targetTimes_N1 が空");
-        }
-        let n1_len = n1.len() as i32;
-
-        let (basetime, validtime): (String, String) = if time_offset <= 0 {
-            // 過去・現在: N1 配列を使う (新しい順、index 0 が最新)
-            let past_idx = ((-time_offset).min(n1_len - 1)) as usize;
-            let t = &n1[past_idx];
-            (t.basetime.clone(), t.validtime.clone())
-        } else {
-            // 未来予測: N2 を取得して validtime で昇順ソート
-            let n2: Vec<TargetTime> = self
-                .client
-                .get("https://www.jma.go.jp/bosai/jmatile/data/nowc/targetTimes_N2.json")
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            if n2.is_empty() {
-                // 未来予測が無ければ最新実況にフォールバック
-                let t = &n1[0];
-                (t.basetime.clone(), t.validtime.clone())
-            } else {
-                let mut sorted = n2;
-                sorted.sort_by(|a, b| a.validtime.cmp(&b.validtime));
-                let idx = ((time_offset - 1) as usize).min(sorted.len() - 1);
-                let t = &sorted[idx];
-                (t.basetime.clone(), t.validtime.clone())
-            }
-        };
-        // URL パスは常に "none"（実況も予測も同じパスで取れる）
-        let elem: &'static str = "none";
+        let aspect = clamp_aspect(aspect);
+        let target = self.select_nowcast_time(time_offset).await?;
+        let basetime = target.basetime.as_str();
+        let validtime = target.validtime.as_str();
         tracing::info!(
             "radar request time_offset={} basetime={} validtime={} elem={}",
             time_offset,
             basetime,
             validtime,
-            elem
+            NOWCAST_ELEM
         );
 
         // 地図と雨雲でズームを分離する。
@@ -744,175 +697,76 @@ impl WeatherProvider for Jma {
         // view 範囲は地図ズームのタイル1枚分に固定 → 自然なズーム表示。
         let map_z: u8 = zoom.min(13);
         let rain_z: u8 = zoom.min(10);
-        // 地図中心タイル
-        let (mz, cx, cy) = lonlat_to_tile(lon, lat, map_z);
-        // 雨雲中心タイル
+        let (_, cx, cy) = lonlat_to_tile(lon, lat, map_z);
         let (_, rcx, rcy) = lonlat_to_tile(lon, lat, rain_z);
-        // 下流コードと変数名を揃えるためのエイリアス
-        let z = mz;
+        let dot_z = map_dot_tile_zoom(map_z, rain_z);
 
         // ---- 5x3 タイル × 4 種類を並列取得 ----
-        // - 雨雲 grid（数値、Brailleフォールバック用 + max計算用）
-        // - 地図ドット（Brailleフォールバック用、現状は使わない予定）
-        // - 雨雲 PNG画像（Kitty graphics 用）
-        // - 地図 PNG画像（Kitty graphics 用）
-        // 横長アスペクト対応のため横方向は ±2 タイル取得する
-        let mut rain_fetches = Vec::with_capacity(15);
-        let mut map_dot_fetches = Vec::with_capacity(15);
-        let mut rain_img_fetches = Vec::with_capacity(15);
-        let mut map_img_fetches = Vec::with_capacity(15);
-        // 地図は map_z で 5x3、雨雲は rain_z で 5x3。
-        for dy in -1i32..=1 {
-            for dx in -2i32..=2 {
-                // 地図側 (map_z)
-                let mtx = cx as i32 + dx;
-                let mty = cy as i32 + dy;
-                if mtx >= 0 && mty >= 0 {
-                    let mtx = mtx as u32;
-                    let mty = mty as u32;
-                    map_dot_fetches.push(async move {
-                        let g = self
-                            .fetch_map_tile(map_dot_tile_zoom(map_z, rain_z), mtx, mty)
-                            .await
-                            .ok();
-                        ((dx, dy), g)
-                    });
-                    map_img_fetches.push(async move {
-                        let g = match self.fetch_map_image(map_z, mtx, mty).await {
-                            Ok(image) => Some(image),
-                            Err(error) => {
-                                tracing::warn!(
-                                    "背景地図タイル取得失敗 style={:?} z={} x={} y={}: {error:#}",
-                                    *self.map_style.lock().unwrap(),
-                                    map_z,
-                                    mtx,
-                                    mty
-                                );
-                                None
-                            }
-                        };
-                        ((dx, dy), g)
-                    });
-                }
-                // 雨雲側 (rain_z, 中心 rcx/rcy)
-                let rtx = rcx as i32 + dx;
-                let rty = rcy as i32 + dy;
-                if rtx >= 0 && rty >= 0 {
-                    let rtx = rtx as u32;
-                    let rty = rty as u32;
-                    let bt = basetime.clone();
-                    let vt = validtime.clone();
-                    rain_fetches.push(async move {
-                        let g = self.fetch_tile(rain_z, rtx, rty, &bt, &vt, elem).await.ok();
-                        ((dx, dy), g)
-                    });
-                    let bt2 = basetime.clone();
-                    let vt2 = validtime.clone();
-                    rain_img_fetches.push(async move {
-                        let g = self
-                            .fetch_rain_image(rain_z, rtx, rty, &bt2, &vt2, elem)
-                            .await
-                            .ok();
-                        ((dx, dy), g)
-                    });
-                }
-            }
-        }
-        let (rain_results, map_results, rain_img_results, map_img_results) = tokio::join!(
-            futures::future::join_all(rain_fetches),
-            futures::future::join_all(map_dot_fetches),
-            futures::future::join_all(rain_img_fetches),
-            futures::future::join_all(map_img_fetches),
+        // - 雨雲 grid（数値。Braille フォールバックの描画と max 計算用）
+        // - 地図ドット（Braille フォールバックの背景用）
+        // - 雨雲 PNG 画像（Kitty graphics 用）
+        // - 地図 PNG 画像（Kitty graphics 用）
+        // `move` クロージャで self・時刻文字列（どれも参照なのでコピーされる）を取り込む。
+        let (rain_grids, map_dot_grids, rain_imgs, map_imgs) = tokio::join!(
+            fetch_tiles_around(rcx, rcy, move |x, y| async move {
+                self.fetch_tile(rain_z, x, y, basetime, validtime, NOWCAST_ELEM)
+                    .await
+                    .ok()
+            }),
+            fetch_tiles_around(cx, cy, move |x, y| async move {
+                self.fetch_map_tile(dot_z, x, y).await.ok()
+            }),
+            fetch_tiles_around(rcx, rcy, move |x, y| async move {
+                self.fetch_rain_image(rain_z, x, y, basetime, validtime, NOWCAST_ELEM)
+                    .await
+                    .ok()
+            }),
+            fetch_tiles_around(cx, cy, move |x, y| async move {
+                let result = self.fetch_map_image(map_z, x, y).await;
+                map_tile_or_warn(result, &self.map_style, map_z, x, y)
+            }),
         );
-        let mut tile_map: HashMap<(i32, i32), Arc<TileGrid>> = HashMap::new();
-        for ((dx, dy), maybe_grid) in rain_results {
-            if let Some(g) = maybe_grid {
-                tile_map.insert((dx, dy), g);
-            }
-        }
-        let mut map_dot_map: HashMap<(i32, i32), Arc<MapDotGrid>> = HashMap::new();
-        for ((dx, dy), maybe_grid) in map_results {
-            if let Some(g) = maybe_grid {
-                map_dot_map.insert((dx, dy), g);
-            }
-        }
-        let mut rain_img_map: HashMap<(i32, i32), Arc<image::RgbaImage>> = HashMap::new();
-        for ((dx, dy), maybe) in rain_img_results {
-            if let Some(g) = maybe {
-                rain_img_map.insert((dx, dy), g);
-            }
-        }
-        let mut map_img_map: HashMap<(i32, i32), Arc<image::RgbaImage>> = HashMap::new();
-        for ((dx, dy), maybe) in map_img_results {
-            if let Some(g) = maybe {
-                map_img_map.insert((dx, dy), g);
-            }
-        }
 
-        // ---- 表示範囲：ユーザー位置を中央に、地図ズーム (map_z) のタイル1枚分 ----
-        // map_z を上げれば view 範囲が自動的に狭くなり、画像はその範囲を綺麗に表示。
-        // 雨雲は z=10 までしか無いので、map_z>10 の時は雨雲のピクセル解像度が見える。
-        let (lat_n_c, lon_w_c) = tile_to_lonlat(map_z, cx, cy);
-        let (lat_s_c, lon_e_c) = tile_to_lonlat(map_z, cx + 1, cy + 1);
-        // 横方向はアスペクト比のぶんだけ view を広げる（縦はタイル1枚分のまま）
-        let half_lon = (lon_e_c - lon_w_c) / 2.0 * aspect;
-        let half_lat = (lat_n_c - lat_s_c) / 2.0;
-        let view_lon_w = lon - half_lon;
-        let view_lon_e = lon + half_lon;
-        let view_lat_s = lat - half_lat;
-        let view_lat_n = lat + half_lat;
+        let view = ViewBounds::around(lat, lon, map_z, aspect);
 
-        // ---- 9 タイル合成 grid をユーザー中心の view 範囲で再サンプル ----
-        // 雨雲データ (data) と背景地図ドット (map_dots) を同じ座標系で同時に組み立てる。
-        let mut data = vec![vec![0.0f64; VIEW_W]; VIEW_H];
-        let mut map_dots = vec![vec![false; VIEW_W]; VIEW_H];
-        for j in 0..VIEW_H {
-            for i in 0..VIEW_W {
-                let v_lon =
-                    view_lon_w + (view_lon_e - view_lon_w) * (i as f64 + 0.5) / VIEW_W as f64;
-                let v_lat =
-                    view_lat_n - (view_lat_n - view_lat_s) * (j as f64 + 0.5) / VIEW_H as f64;
-                let (_zz, tx, ty) = lonlat_to_tile(v_lon, v_lat, z);
-                let dx = tx as i32 - cx as i32;
-                let dy = ty as i32 - cy as i32;
-                if !(-2..=2).contains(&dx) || !(-1..=1).contains(&dy) {
-                    continue;
-                }
-                // タイル内のピクセル位置（左上= (lat_n_t, lon_w_t)）
-                let (lat_n_t, lon_w_t) = tile_to_lonlat(z, tx, ty);
-                let (lat_s_t, lon_e_t) = tile_to_lonlat(z, tx + 1, ty + 1);
-                let fx = (v_lon - lon_w_t) / (lon_e_t - lon_w_t);
-                let fy = (lat_n_t - v_lat) / (lat_n_t - lat_s_t);
-                let ti = ((fx * TILE_W as f64) as usize).min(TILE_W - 1);
-                let tj = ((fy * TILE_H as f64) as usize).min(TILE_H - 1);
-                if let Some(tile) = tile_map.get(&(dx, dy)) {
-                    data[j][i] = tile[tj][ti];
-                }
-                if let Some(map_tile) = map_dot_map.get(&(dx, dy)) {
-                    map_dots[j][i] = map_tile[tj][ti];
-                }
-            }
-        }
+        // 数値グリッドは地図ドットと同じ座標系 (map_z, 中心 cx/cy) で再サンプルする。
+        // 注意: 雨雲 grid は rain_z で取得しているので、map_z > rain_z のときは
+        // タイルの対応がずれる（既存の挙動をそのまま保っている）。
+        let (data, map_dots) = resample_to_view(
+            &view,
+            TileLayer {
+                z: map_z,
+                cx,
+                cy,
+                tiles: &rain_grids,
+            },
+            TileLayer {
+                z: map_z,
+                cx,
+                cy,
+                tiles: &map_dot_grids,
+            },
+        );
 
-        let observed_at = parse_jma_compact(&validtime).unwrap_or_else(|_| Local::now());
+        let observed_at = parse_jma_compact(validtime).unwrap_or_else(|_| Local::now());
 
         // ---- Kitty graphics 用合成画像を生成 ----
         let composite_image = build_composite_image(
             aspect,
-            map_z,
-            cx,
-            cy,
-            rain_z,
-            rcx,
-            rcy,
-            view_lon_w,
-            view_lon_e,
-            view_lat_s,
-            view_lat_n,
-            lon,
-            lat,
-            &map_img_map,
-            &rain_img_map,
+            &view,
+            (lon, lat),
+            TileLayer {
+                z: map_z,
+                cx,
+                cy,
+                tiles: &map_imgs,
+            },
+            TileLayer {
+                z: rain_z,
+                cx: rcx,
+                cy: rcy,
+                tiles: &rain_imgs,
+            },
         );
 
         Ok(RadarGrid {
@@ -921,102 +775,128 @@ impl WeatherProvider for Jma {
             data,
             map_dots,
             composite_image,
-            bounds: ((view_lat_s, view_lon_w), (view_lat_n, view_lon_e)),
+            bounds: view.as_grid_bounds(),
             observed_at,
         })
     }
 }
 
-/// 5x3 タイルを地理座標系のキャンバスに貼り合わせ、
-/// ユーザー位置を中心にした view 範囲をクロップ。
-/// 雨雲は地図の上に alpha blend で重ねる。
-#[allow(clippy::too_many_arguments)]
-fn build_composite_image(
-    aspect: f64,
-    map_z: u8,
-    map_cx: u32,
-    map_cy: u32,
-    rain_z: u8,
-    rain_cx: u32,
-    rain_cy: u32,
-    view_lon_w: f64,
-    view_lon_e: f64,
-    view_lat_s: f64,
-    view_lat_n: f64,
-    user_lon: f64,
-    user_lat: f64,
-    map_imgs: &HashMap<(i32, i32), Arc<image::RgbaImage>>,
-    rain_imgs: &HashMap<(i32, i32), Arc<image::RgbaImage>>,
-) -> Option<image::DynamicImage> {
-    use image::Rgba;
+// ===== ナウキャストの時刻選択 =====
 
-    // 出力解像度。view の地理的な縦横比（≒aspect）とピクセル比を一致させないと
-    // 画像が縦/横に潰れて見える。
-    // 表示パネルの幅をレイアウト側で「画像のアスペクト比に合わせる」ことで歪み回避。
-    let out_h: u32 = 1024;
-    let out_w: u32 = ((out_h as f64 * aspect).round() as u32).clamp(1024, 2560);
+/// ナウキャストのタイル URL の要素部分。実況も予測も "none" で取れる
+/// （サーバが basetime/validtime の組合せから判別する）。
+const NOWCAST_ELEM: &str = "none";
+/// 過去・現在の実況 (basetime == validtime)。新しい順に並んでいる。
+const NOWCAST_N1_URL: &str = "https://www.jma.go.jp/bosai/jmatile/data/nowc/targetTimes_N1.json";
+/// 未来予測 (basetime 共通、validtime が +5..+60 分)。
+const NOWCAST_N2_URL: &str = "https://www.jma.go.jp/bosai/jmatile/data/nowc/targetTimes_N2.json";
 
-    // 9 タイル合成キャンバスは「中心タイル + 周辺8タイル」= 3 タイル幅 × 3 タイル高
-    // タイル1枚=256ピクセル → 合成は 768x768
-    // ただし出力は view 範囲（地理座標）でクロップするので、合成の中間ステップとして
-    // 各出力ピクセルに対応するタイルとピクセル位置を逆引きで求める方式にする。
+/// targetTimes_N1/N2.json の 1 要素
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+struct TargetTime {
+    basetime: String,
+    validtime: String,
+}
 
-    let mut canvas = image::RgbaImage::from_pixel(out_w, out_h, Rgba([255, 255, 255, 255]));
-
-    for j in 0..out_h {
-        for i in 0..out_w {
-            // ピクセル位置 → 地理座標（view 範囲を比例分割）
-            let v_lon = view_lon_w + (view_lon_e - view_lon_w) * (i as f64 + 0.5) / out_w as f64;
-            let v_lat = view_lat_n - (view_lat_n - view_lat_s) * (j as f64 + 0.5) / out_h as f64;
-
-            // ---- 地図サンプル (map_z タイル空間) ----
-            let mut base = Rgba([255, 255, 255, 255]);
-            let (_, mtx, mty) = lonlat_to_tile(v_lon, v_lat, map_z);
-            let mdx = mtx as i32 - map_cx as i32;
-            let mdy = mty as i32 - map_cy as i32;
-            if (-2..=2).contains(&mdx)
-                && (-1..=1).contains(&mdy)
-                && let Some(map) = map_imgs.get(&(mdx, mdy))
-            {
-                let (lat_n_t, lon_w_t) = tile_to_lonlat(map_z, mtx, mty);
-                let (lat_s_t, lon_e_t) = tile_to_lonlat(map_z, mtx + 1, mty + 1);
-                let fx = (v_lon - lon_w_t) / (lon_e_t - lon_w_t);
-                let fy = (lat_n_t - v_lat) / (lat_n_t - lat_s_t);
-                base = sample_bilinear(map, fx, fy);
-            }
-            // ---- 雨雲サンプル (rain_z タイル空間) ----
-            let (_, rtx, rty) = lonlat_to_tile(v_lon, v_lat, rain_z);
-            let rdx = rtx as i32 - rain_cx as i32;
-            let rdy = rty as i32 - rain_cy as i32;
-            if (-2..=2).contains(&rdx)
-                && (-1..=1).contains(&rdy)
-                && let Some(rain) = rain_imgs.get(&(rdx, rdy))
-            {
-                let (lat_n_t, lon_w_t) = tile_to_lonlat(rain_z, rtx, rty);
-                let (lat_s_t, lon_e_t) = tile_to_lonlat(rain_z, rtx + 1, rty + 1);
-                let fx = (v_lon - lon_w_t) / (lon_e_t - lon_w_t);
-                let fy = (lat_n_t - v_lat) / (lat_n_t - lat_s_t);
-                let mmh = sample_rain_max(rain, fx, fy);
-                if let Some((rc, gc, bc, ac)) = rain_to_yahoo(mmh) {
-                    let a = ac as f64 / 255.0;
-                    base.0[0] = blend(base.0[0], rc, a);
-                    base.0[1] = blend(base.0[1], gc, a);
-                    base.0[2] = blend(base.0[2], bc, a);
-                }
-            }
-            canvas.put_pixel(i, j, base);
-        }
+impl Jma {
+    async fn fetch_target_times(&self, url: &str) -> Result<Vec<TargetTime>> {
+        Ok(self
+            .client
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
     }
 
-    // ユーザー位置に黄色の十字を描き込む
-    let user_px = ((user_lon - view_lon_w) / (view_lon_e - view_lon_w) * out_w as f64) as i32;
-    let user_py = ((view_lat_n - user_lat) / (view_lat_n - view_lat_s) * out_h as f64) as i32;
-    draw_cross(&mut canvas, user_px, user_py, 12, Rgba([255, 220, 0, 255]));
+    /// time_offset に対応するナウキャストの時刻を選ぶ。
+    /// 未来予測 (N2) は time_offset > 0 のときだけ取得する。
+    async fn select_nowcast_time(&self, time_offset: i32) -> Result<TargetTime> {
+        let n1 = self.fetch_target_times(NOWCAST_N1_URL).await?;
+        if n1.is_empty() {
+            anyhow::bail!("ナウキャスト targetTimes_N1 が空");
+        }
+        let n2 = if time_offset > 0 {
+            self.fetch_target_times(NOWCAST_N2_URL).await?
+        } else {
+            Vec::new()
+        };
+        Ok(pick_target_time(&n1, n2, time_offset))
+    }
+}
 
-    // 凡例カラーバーを下端に焼き込む
-    draw_legend_bar(&mut canvas);
+/// time_offset から使う時刻を決める（通信なしの純粋な関数なのでテストしやすい）。
+/// - 0 以下: 実況 N1 の |offset| 番目（0 が最新）。古すぎれば最古にクランプ
+/// - 正:    予測 N2 を validtime 昇順に並べた (offset-1) 番目。範囲外は最後にクランプ。
+///   N2 が空なら最新の実況にフォールバック
+///
+/// `n1` は空でないこと（呼び出し側で確認済み）。
+fn pick_target_time(n1: &[TargetTime], mut n2: Vec<TargetTime>, time_offset: i32) -> TargetTime {
+    if time_offset <= 0 {
+        let past_idx = (-time_offset).min(n1.len() as i32 - 1) as usize;
+        n1[past_idx].clone()
+    } else if n2.is_empty() {
+        n1[0].clone()
+    } else {
+        n2.sort_by(|a, b| a.validtime.cmp(&b.validtime));
+        let idx = ((time_offset - 1) as usize).min(n2.len() - 1);
+        n2.swap_remove(idx)
+    }
+}
 
-    Some(image::DynamicImage::ImageRgba8(canvas))
+// ===== 表示範囲への再サンプル・画像合成 =====
+
+/// 雨雲の数値グリッドと地図ドットを、表示範囲 view を VIEW_W x VIEW_H に分けた格子に再サンプルする。
+/// 対応するタイルが無いマスは 0.0 / false のまま。
+fn resample_to_view(
+    view: &ViewBounds,
+    rain: TileLayer<'_, TileGrid>,
+    dots: TileLayer<'_, MapDotGrid>,
+) -> (Vec<Vec<f64>>, Vec<Vec<bool>>) {
+    let mut data = vec![vec![0.0f64; VIEW_W]; VIEW_H];
+    let mut map_dots = vec![vec![false; VIEW_W]; VIEW_H];
+    for j in 0..VIEW_H {
+        for i in 0..VIEW_W {
+            let (v_lon, v_lat) = view.cell_center(i as u32, j as u32, VIEW_W as u32, VIEW_H as u32);
+            if let Some((tile, fx, fy)) = rain.locate(v_lon, v_lat) {
+                let (ti, tj) = tile_cell(fx, fy);
+                data[j][i] = tile[tj][ti];
+            }
+            if let Some((tile, fx, fy)) = dots.locate(v_lon, v_lat) {
+                let (ti, tj) = tile_cell(fx, fy);
+                map_dots[j][i] = tile[tj][ti];
+            }
+        }
+    }
+    (data, map_dots)
+}
+
+/// タイル内の相対位置 (fx, fy) → 128x128 グリッドの (列, 行)
+fn tile_cell(fx: f64, fy: f64) -> (usize, usize) {
+    let ti = ((fx * TILE_W as f64) as usize).min(TILE_W - 1);
+    let tj = ((fy * TILE_H as f64) as usize).min(TILE_H - 1);
+    (ti, tj)
+}
+
+/// 地図の上に JMA ナウキャスト画像を重ねた合成画像を作る。
+/// ナウキャストの色を一度 mm/h に戻し、表示用の配色 (rain_to_yahoo) で塗り直して alpha blend する。
+fn build_composite_image(
+    aspect: f64,
+    view: &ViewBounds,
+    user: (f64, f64),
+    map: TileLayer<'_, image::RgbaImage>,
+    rain: TileLayer<'_, image::RgbaImage>,
+) -> Option<image::DynamicImage> {
+    compose_radar_image(aspect, view, user, map, rain, |tile, fx, fy, pixel| {
+        let mmh = sample_rain_max(tile, fx, fy);
+        if let Some((rc, gc, bc, ac)) = rain_to_yahoo(mmh) {
+            let a = ac as f64 / 255.0;
+            pixel.0[0] = blend(pixel.0[0], rc, a);
+            pixel.0[1] = blend(pixel.0[1], gc, a);
+            pixel.0[2] = blend(pixel.0[2], bc, a);
+        }
+    })
 }
 
 /// 0..255 のチャンネルを alpha 合成（fg を a の割合で混ぜる）

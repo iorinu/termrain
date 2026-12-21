@@ -9,6 +9,7 @@ pub mod geocoding;
 pub mod jma;
 pub mod open_meteo;
 mod openfreemap;
+mod radar_view;
 
 use anyhow::Result;
 use async_trait::async_trait;

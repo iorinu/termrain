@@ -1,9 +1,10 @@
 use super::{
-    Jma, binarize_map_tile, blend, build_composite_image, downsample_tile, draw_cross,
+    Jma, TargetTime, binarize_map_tile, blend, build_composite_image, downsample_tile, draw_cross,
     draw_legend_bar, jma_weather_code_text, lonlat_to_tile, map_dot_tile_zoom,
-    nowcast_color_to_mmh, parse_jma_compact, rain_to_yahoo, sample_bilinear, text_to_icon,
-    tile_to_lonlat,
+    nowcast_color_to_mmh, parse_jma_compact, pick_target_time, rain_to_yahoo, sample_bilinear,
+    text_to_icon, tile_to_lonlat,
 };
+use crate::api::radar_view::{TileLayer, ViewBounds};
 use crate::api::test_support::counting_proxy_client;
 use crate::api::{WeatherIcon, WeatherProvider};
 use crate::config::MapStyle;
@@ -174,20 +175,25 @@ fn downsample_and_binarize_preserve_a_signal_in_the_first_cell() {
 fn composite_image_has_expected_size_and_user_marker() {
     let image = build_composite_image(
         1.0,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        -45.0,
-        45.0,
-        -45.0,
-        45.0,
-        0.0,
-        0.0,
-        &std::collections::HashMap::new(),
-        &std::collections::HashMap::new(),
+        &ViewBounds {
+            lon_w: -45.0,
+            lon_e: 45.0,
+            lat_s: -45.0,
+            lat_n: 45.0,
+        },
+        (0.0, 0.0),
+        TileLayer {
+            z: 1,
+            cx: 1,
+            cy: 1,
+            tiles: &std::collections::HashMap::new(),
+        },
+        TileLayer {
+            z: 1,
+            cx: 1,
+            cy: 1,
+            tiles: &std::collections::HashMap::new(),
+        },
     )
     .unwrap()
     .to_rgba8();
@@ -203,4 +209,24 @@ fn legend_bar_writes_the_first_and_last_color_stops() {
 
     assert_eq!(img.get_pixel(2, 38), &image::Rgba([200, 230, 255, 230]));
     assert_eq!(img.get_pixel(81, 38), &image::Rgba([120, 30, 130, 230]));
+}
+
+#[test]
+fn picks_past_and_future_nowcast_times_with_clamping() {
+    let t = |v: &str| TargetTime {
+        basetime: "base".into(),
+        validtime: v.into(),
+    };
+    // N1 は新しい順
+    let n1 = vec![t("v3"), t("v2"), t("v1")];
+    assert_eq!(pick_target_time(&n1, Vec::new(), 0), t("v3"));
+    assert_eq!(pick_target_time(&n1, Vec::new(), -1), t("v2"));
+    // 古すぎる指定は最古にクランプ
+    assert_eq!(pick_target_time(&n1, Vec::new(), -10), t("v1"));
+    // N2 は validtime 昇順に並べ替えてから選ぶ。範囲外は最後にクランプ
+    let n2 = vec![t("f3"), t("f1"), t("f2")];
+    assert_eq!(pick_target_time(&n1, n2.clone(), 1), t("f1"));
+    assert_eq!(pick_target_time(&n1, n2, 10), t("f3"));
+    // 未来予測が無ければ最新の実況
+    assert_eq!(pick_target_time(&n1, Vec::new(), 2), t("v3"));
 }
