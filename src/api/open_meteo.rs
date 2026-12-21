@@ -604,11 +604,8 @@ struct RvIndex {
 /// RainViewer の雨雲タイル PNG を取得して RgbaImage にする。
 /// 失敗時は呼び出し側で None 扱いにして、その位置の雨雲はスキップする。
 ///
-/// RainViewer は地域・ズームによってはレーダーデータがなく、
-/// 「Zoom Level Not Supported」と書かれた固定 placeholder PNG を返してくる。
-/// この placeholder は 1370 バイトの 4-bit palette PNG で内容が固定。
-/// 本物の雨雲タイル（雨雲がほぼ無い透明タイルでも 2 KB 以上ある）と
-/// 明確に区別できるので、サイズで弾いて map のみ表示するようにする。
+/// RainViewer は非対応ズーム等で placeholder PNG を返すことがある。
+/// 圧縮サイズは有効な画像でも変わるため、デコード後の RGBA ピクセルで判定する。
 async fn fetch_radar_tile(client: &reqwest::Client, url: &str) -> Result<Arc<image::RgbaImage>> {
     let bytes = client
         .get(url)
@@ -617,13 +614,35 @@ async fn fetch_radar_tile(client: &reqwest::Client, url: &str) -> Result<Arc<ima
         .error_for_status()?
         .bytes()
         .await?;
-    if bytes.len() < 2000 {
-        anyhow::bail!("RainViewer placeholder tile (no radar coverage at this zoom)");
-    }
-    let img = image::load_from_memory(&bytes)
+    let img = decode_rainviewer_tile(&bytes)?;
+    Ok(Arc::new(img))
+}
+
+fn decode_rainviewer_tile(bytes: &[u8]) -> Result<image::RgbaImage> {
+    let img = image::load_from_memory(bytes)
         .context("RainViewer タイルのデコード失敗")?
         .to_rgba8();
-    Ok(Arc::new(img))
+    if is_rainviewer_placeholder(&img) {
+        anyhow::bail!("RainViewer placeholder tile (no radar coverage at this zoom)");
+    }
+    Ok(img)
+}
+
+/// PNG の圧縮方式やメタデータに左右されないよう、デコード後の画素を指紋化する。
+fn rgba_fingerprint(img: &image::RgbaImage) -> u64 {
+    img.as_raw().iter().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+fn is_rainviewer_placeholder(img: &image::RgbaImage) -> bool {
+    // 2026-12-20 に RainViewer 公開タイルから取得した既知の応答。
+    // PNG のバイト列ではなく、デコード後の RGBA 全画素で比較する。
+    const PLACEHOLDER_FINGERPRINTS: &[u64] = &[
+        0xad447c152b03e5e6, // z=8 unsupported-zoom stub (複数座標で同一画素)
+        0x9c735bed0a722325, // z=7 の完全透過タイル
+    ];
+    img.dimensions() == (256, 256) && PLACEHOLDER_FINGERPRINTS.contains(&rgba_fingerprint(img))
 }
 
 /// 背景地図の上に RainViewer 雨雲タイルをアルファ合成する。
