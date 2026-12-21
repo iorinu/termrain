@@ -203,6 +203,39 @@ fn exposes_the_rainviewer_supported_offset_range() {
 }
 
 #[test]
+fn caps_every_possible_rainviewer_zoom_value() {
+    // 上限以下はそのまま、上限を超えるズームは上限に丸める
+    assert_eq!(rainviewer_zoom(0), 0);
+    assert_eq!(rainviewer_zoom(5), 5);
+    assert_eq!(rainviewer_zoom(7), 7);
+    assert_eq!(rainviewer_zoom(8), 7);
+    assert_eq!(rainviewer_zoom(13), 7);
+    for zoom in u8::MIN..=u8::MAX {
+        assert!(rainviewer_zoom(zoom) <= RAINVIEWER_MAX_ZOOM);
+    }
+}
+
+#[test]
+fn decodes_small_sparse_png_and_preserves_semitransparent_rgba() {
+    let mut image = image::RgbaImage::from_pixel(256, 256, image::Rgba([0, 0, 0, 0]));
+    let expected = image::Rgba([20, 80, 160, 127]);
+    image.put_pixel(128, 128, expected);
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+    assert!(encoded.get_ref().len() < 2000);
+    let decoded = decode_rainviewer_tile(encoded.get_ref()).unwrap();
+    assert_eq!(decoded.dimensions(), (256, 256));
+    assert_eq!(decoded.get_pixel(128, 128), &expected);
+}
+
+#[test]
+fn corrupt_rainviewer_image_cannot_be_decoded() {
+    assert!(decode_rainviewer_tile(b"not a png").is_err());
+}
+
+#[test]
 fn composite_image_has_expected_size_and_user_marker() {
     let image = build_composite_image_rv(
         1.0,

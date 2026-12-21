@@ -15,6 +15,15 @@ use super::jma::{
 use super::{CurrentWeather, DailyPoint, HourlyPoint, RadarGrid, WeatherIcon, WeatherProvider};
 
 const API_BASE: &str = "https://api.open-meteo.com/v1/forecast";
+/// RainViewer 無料 API の最大ズーム。z>=8 は世界中どこでも "Zoom Level Not Supported"
+/// の placeholder 画像が返り、雨雲として合成されてしまうため、この値を超えないこと。
+/// （有料の Maps API なら z=12 まで対応するが、無料枠の間はここで固定する）
+const RAINVIEWER_MAX_ZOOM: u8 = 7;
+
+/// 雨雲タイルの取得ズームを RainViewer 無料 API の上限に制限する。
+fn rainviewer_zoom(zoom: u8) -> u8 {
+    zoom.min(RAINVIEWER_MAX_ZOOM)
+}
 
 type MapTileKey = (&'static str, u8, u32, u32);
 
@@ -392,11 +401,9 @@ impl WeatherProvider for OpenMeteo {
         // Open-Meteo の多地点 precipitation は無料枠のレート制限がきつくて
         // 512地点クエリだとすぐ 429 になるので RainViewer に切り替えた。
         let map_z: u8 = zoom.min(13);
-        // RainViewer の Free Weather Maps API は z<=7 までしか配信していない
-        // （z=8 以上は世界中どこを取っても "Zoom Level Not Supported" placeholder が返る）。
-        // 有料の Maps API なら z=12 まで対応するが、無料枠でやる以上ここは固定。
+        // RainViewer の Free Weather Maps API が対応する最大ズームに制限する。
         // 1タイル ~80km 相当だが、雨雲の広域分布を見る用途には十分。
-        let radar_z: u8 = zoom.min(7);
+        let radar_z = rainviewer_zoom(zoom);
         let (_, mcx, mcy) = lonlat_to_tile(lon, lat, map_z);
         let (_, rcx, rcy) = lonlat_to_tile(lon, lat, radar_z);
 
@@ -494,7 +501,23 @@ impl WeatherProvider for OpenMeteo {
                 let url = format!("{tile_url_base}/256/{radar_z}/{tx}/{ty}/{color_scheme}/1_1.png");
                 let client = self.client.clone();
                 radar_fetches.push(async move {
-                    let g = fetch_radar_tile(&client, &url).await.ok();
+                    let g = match fetch_radar_tile(&client, &url).await {
+                        Ok(image) => Some(image),
+                        Err(error) => {
+                            // URL はタイル座標から利用者の位置が分かるので含めない。
+                            // 原因の切り分け用に HTTP ステータスだけを記録する。
+                            let status = error
+                                .downcast_ref::<reqwest::Error>()
+                                .and_then(reqwest::Error::status);
+                            tracing::warn!(
+                                ?status,
+                                dx,
+                                dy,
+                                "RainViewer タイル取得またはデコード失敗; tile skipped"
+                            );
+                            None
+                        }
+                    };
                     ((dx, dy), g)
                 });
             }
@@ -604,11 +627,7 @@ struct RvIndex {
 /// RainViewer の雨雲タイル PNG を取得して RgbaImage にする。
 /// 失敗時は呼び出し側で None 扱いにして、その位置の雨雲はスキップする。
 ///
-/// RainViewer は地域・ズームによってはレーダーデータがなく、
-/// 「Zoom Level Not Supported」と書かれた固定 placeholder PNG を返してくる。
-/// この placeholder は 1370 バイトの 4-bit palette PNG で内容が固定。
-/// 本物の雨雲タイル（雨雲がほぼ無い透明タイルでも 2 KB 以上ある）と
-/// 明確に区別できるので、サイズで弾いて map のみ表示するようにする。
+/// HTTP 応答を PNG としてデコードし、透明度を保持した RGBA 画像を返す。
 async fn fetch_radar_tile(client: &reqwest::Client, url: &str) -> Result<Arc<image::RgbaImage>> {
     let bytes = client
         .get(url)
@@ -617,13 +636,14 @@ async fn fetch_radar_tile(client: &reqwest::Client, url: &str) -> Result<Arc<ima
         .error_for_status()?
         .bytes()
         .await?;
-    if bytes.len() < 2000 {
-        anyhow::bail!("RainViewer placeholder tile (no radar coverage at this zoom)");
-    }
-    let img = image::load_from_memory(&bytes)
-        .context("RainViewer タイルのデコード失敗")?
-        .to_rgba8();
+    let img = decode_rainviewer_tile(&bytes)?;
     Ok(Arc::new(img))
+}
+
+fn decode_rainviewer_tile(bytes: &[u8]) -> Result<image::RgbaImage> {
+    Ok(image::load_from_memory(bytes)
+        .context("RainViewer タイルのデコード失敗")?
+        .to_rgba8())
 }
 
 /// 背景地図の上に RainViewer 雨雲タイルをアルファ合成する。

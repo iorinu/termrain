@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Cap RainViewer tile requests at the supported maximum zoom and remove the
+  compressed-size rejection, so small and fully transparent tiles are decoded
+  normally. Skip individual failed radar tile requests while logging a
+  sanitized warning without their URLs or error details.
+
 ## [0.5.2] - 2026-12-20
 
 ### Changed
