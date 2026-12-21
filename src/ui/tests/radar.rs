@@ -211,3 +211,14 @@ fn keeps_a_compact_carto_attribution_in_a_short_image_panel() {
     assert!(text.contains("© OSM contributors"));
     assert!(text.contains("© CARTO"));
 }
+
+#[test]
+fn formats_relative_time_labels_in_both_languages() {
+    use crate::i18n::Language;
+    assert_eq!(relative_time_label(0, Language::Japanese), "現在");
+    assert_eq!(relative_time_label(5, Language::Japanese), "+5分");
+    assert_eq!(relative_time_label(-10, Language::Japanese), "-10分");
+    assert_eq!(relative_time_label(0, Language::English), "now");
+    assert_eq!(relative_time_label(5, Language::English), "+5min");
+    assert_eq!(relative_time_label(-10, Language::English), "-10min");
+}
