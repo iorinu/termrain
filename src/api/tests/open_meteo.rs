@@ -204,8 +204,13 @@ fn exposes_the_rainviewer_supported_offset_range() {
 
 #[test]
 fn caps_every_possible_rainviewer_zoom_value() {
+    // 上限以下はそのまま、上限を超えるズームは上限に丸める
+    assert_eq!(rainviewer_zoom(0), 0);
+    assert_eq!(rainviewer_zoom(5), 5);
+    assert_eq!(rainviewer_zoom(7), 7);
+    assert_eq!(rainviewer_zoom(8), 7);
+    assert_eq!(rainviewer_zoom(13), 7);
     for zoom in u8::MIN..=u8::MAX {
-        assert_eq!(rainviewer_zoom(zoom), zoom.min(RAINVIEWER_MAX_ZOOM));
         assert!(rainviewer_zoom(zoom) <= RAINVIEWER_MAX_ZOOM);
     }
 }

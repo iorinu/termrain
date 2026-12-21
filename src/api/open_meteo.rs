@@ -15,7 +15,15 @@ use super::jma::{
 use super::{CurrentWeather, DailyPoint, HourlyPoint, RadarGrid, WeatherIcon, WeatherProvider};
 
 const API_BASE: &str = "https://api.open-meteo.com/v1/forecast";
+/// RainViewer 無料 API の最大ズーム。z>=8 は世界中どこでも "Zoom Level Not Supported"
+/// の placeholder 画像が返り、雨雲として合成されてしまうため、この値を超えないこと。
+/// （有料の Maps API なら z=12 まで対応するが、無料枠の間はここで固定する）
 const RAINVIEWER_MAX_ZOOM: u8 = 7;
+
+/// 雨雲タイルの取得ズームを RainViewer 無料 API の上限に制限する。
+fn rainviewer_zoom(zoom: u8) -> u8 {
+    zoom.min(RAINVIEWER_MAX_ZOOM)
+}
 
 type MapTileKey = (&'static str, u8, u32, u32);
 
@@ -495,12 +503,17 @@ impl WeatherProvider for OpenMeteo {
                 radar_fetches.push(async move {
                     let g = match fetch_radar_tile(&client, &url).await {
                         Ok(image) => Some(image),
-                        Err(_) => {
-                            // URL や HTTP エラー本文を含めず、失敗したタイルだけを記録する。
+                        Err(error) => {
+                            // URL はタイル座標から利用者の位置が分かるので含めない。
+                            // 原因の切り分け用に HTTP ステータスだけを記録する。
+                            let status = error
+                                .downcast_ref::<reqwest::Error>()
+                                .and_then(reqwest::Error::status);
                             tracing::warn!(
-                                "RainViewer タイル取得またはデコード失敗; tile skipped dx={} dy={}",
+                                ?status,
                                 dx,
-                                dy
+                                dy,
+                                "RainViewer タイル取得またはデコード失敗; tile skipped"
                             );
                             None
                         }
@@ -580,10 +593,6 @@ impl WeatherProvider for OpenMeteo {
 }
 
 // ===== RainViewer のレスポンス型 =====
-
-fn rainviewer_zoom(zoom: u8) -> u8 {
-    zoom.min(RAINVIEWER_MAX_ZOOM)
-}
 //
 // インデックス JSON 例:
 // {
