@@ -203,9 +203,18 @@ fn exposes_the_rainviewer_supported_offset_range() {
 }
 
 #[test]
-fn placeholder_detection_does_not_reject_small_valid_rgba_images() {
+fn caps_every_possible_rainviewer_zoom_value() {
+    for zoom in u8::MIN..=u8::MAX {
+        assert_eq!(rainviewer_zoom(zoom), zoom.min(RAINVIEWER_MAX_ZOOM));
+        assert!(rainviewer_zoom(zoom) <= RAINVIEWER_MAX_ZOOM);
+    }
+}
+
+#[test]
+fn decodes_small_sparse_png_and_preserves_semitransparent_rgba() {
     let mut image = image::RgbaImage::from_pixel(256, 256, image::Rgba([0, 0, 0, 0]));
-    image.put_pixel(128, 128, image::Rgba([20, 80, 160, 255]));
+    let expected = image::Rgba([20, 80, 160, 127]);
+    image.put_pixel(128, 128, expected);
     let mut encoded = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(image)
         .write_to(&mut encoded, image::ImageFormat::Png)
@@ -213,86 +222,12 @@ fn placeholder_detection_does_not_reject_small_valid_rgba_images() {
     assert!(encoded.get_ref().len() < 2000);
     let decoded = decode_rainviewer_tile(encoded.get_ref()).unwrap();
     assert_eq!(decoded.dimensions(), (256, 256));
-    assert_eq!(
-        decoded.get_pixel(128, 128),
-        &image::Rgba([20, 80, 160, 255])
-    );
-}
-
-#[test]
-fn rgba_fingerprint_is_independent_of_png_encoding() {
-    let image = image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba([x as u8, y as u8, 127, 255]));
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(image.clone())
-        .write_to(&mut encoded, image::ImageFormat::Png)
-        .unwrap();
-    let decoded = image::load_from_memory(encoded.get_ref())
-        .unwrap()
-        .to_rgba8();
-    assert_eq!(rgba_fingerprint(&image), rgba_fingerprint(&decoded));
+    assert_eq!(decoded.get_pixel(128, 128), &expected);
 }
 
 #[test]
 fn corrupt_rainviewer_image_cannot_be_decoded() {
     assert!(decode_rainviewer_tile(b"not a png").is_err());
-}
-
-#[test]
-fn recognizes_verified_rainviewer_placeholder_fixtures_after_decoding() {
-    for bytes in [
-        include_bytes!("fixtures/rainviewer/unsupported-zoom-z8.png").as_slice(),
-        include_bytes!("fixtures/rainviewer/fully-transparent-z7.png").as_slice(),
-    ] {
-        assert!(decode_rainviewer_tile(bytes).is_err());
-    }
-}
-
-#[test]
-fn preserves_a_genuine_rainviewer_tile_and_transparency() {
-    let image =
-        decode_rainviewer_tile(include_bytes!("fixtures/rainviewer/paris-z7-sample.png")).unwrap();
-    assert!(!is_rainviewer_placeholder(&image));
-    assert!(image.pixels().any(|pixel| pixel.0[3] == 0));
-    assert!(image.pixels().any(|pixel| pixel.0[3] > 0));
-}
-
-#[test]
-fn placeholder_fingerprint_survives_different_png_encoding() {
-    let source = image::load_from_memory(include_bytes!(
-        "fixtures/rainviewer/unsupported-zoom-z8.png"
-    ))
-    .unwrap()
-    .to_rgba8();
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(source.clone())
-        .write_to(&mut encoded, image::ImageFormat::Png)
-        .unwrap();
-    let decoded = image::load_from_memory(encoded.get_ref())
-        .unwrap()
-        .to_rgba8();
-    assert_ne!(
-        encoded.get_ref().as_slice(),
-        include_bytes!("fixtures/rainviewer/unsupported-zoom-z8.png")
-    );
-    assert!(is_rainviewer_placeholder(&decoded));
-}
-
-#[test]
-fn placeholder_fingerprint_includes_image_dimensions() {
-    let tile = image::load_from_memory(include_bytes!(
-        "fixtures/rainviewer/fully-transparent-z7.png"
-    ))
-    .unwrap()
-    .to_rgba8();
-    let same_pixels_different_dimensions =
-        image::RgbaImage::from_raw(128, 512, tile.into_raw()).unwrap();
-    assert_eq!(
-        rgba_fingerprint(&same_pixels_different_dimensions),
-        0x9c735bed0a722325
-    );
-    assert!(!is_rainviewer_placeholder(
-        &same_pixels_different_dimensions
-    ));
 }
 
 #[test]

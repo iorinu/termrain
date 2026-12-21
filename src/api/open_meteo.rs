@@ -15,6 +15,7 @@ use super::jma::{
 use super::{CurrentWeather, DailyPoint, HourlyPoint, RadarGrid, WeatherIcon, WeatherProvider};
 
 const API_BASE: &str = "https://api.open-meteo.com/v1/forecast";
+const RAINVIEWER_MAX_ZOOM: u8 = 7;
 
 type MapTileKey = (&'static str, u8, u32, u32);
 
@@ -392,11 +393,9 @@ impl WeatherProvider for OpenMeteo {
         // Open-Meteo の多地点 precipitation は無料枠のレート制限がきつくて
         // 512地点クエリだとすぐ 429 になるので RainViewer に切り替えた。
         let map_z: u8 = zoom.min(13);
-        // RainViewer の Free Weather Maps API は z<=7 までしか配信していない
-        // （z=8 以上は世界中どこを取っても "Zoom Level Not Supported" placeholder が返る）。
-        // 有料の Maps API なら z=12 まで対応するが、無料枠でやる以上ここは固定。
+        // RainViewer の Free Weather Maps API が対応する最大ズームに制限する。
         // 1タイル ~80km 相当だが、雨雲の広域分布を見る用途には十分。
-        let radar_z: u8 = zoom.min(7);
+        let radar_z = rainviewer_zoom(zoom);
         let (_, mcx, mcy) = lonlat_to_tile(lon, lat, map_z);
         let (_, rcx, rcy) = lonlat_to_tile(lon, lat, radar_z);
 
@@ -494,7 +493,18 @@ impl WeatherProvider for OpenMeteo {
                 let url = format!("{tile_url_base}/256/{radar_z}/{tx}/{ty}/{color_scheme}/1_1.png");
                 let client = self.client.clone();
                 radar_fetches.push(async move {
-                    let g = fetch_radar_tile(&client, &url).await.ok();
+                    let g = match fetch_radar_tile(&client, &url).await {
+                        Ok(image) => Some(image),
+                        Err(_) => {
+                            // URL や HTTP エラー本文を含めず、失敗したタイルだけを記録する。
+                            tracing::warn!(
+                                "RainViewer タイル取得またはデコード失敗; tile skipped dx={} dy={}",
+                                dx,
+                                dy
+                            );
+                            None
+                        }
+                    };
                     ((dx, dy), g)
                 });
             }
@@ -570,6 +580,10 @@ impl WeatherProvider for OpenMeteo {
 }
 
 // ===== RainViewer のレスポンス型 =====
+
+fn rainviewer_zoom(zoom: u8) -> u8 {
+    zoom.min(RAINVIEWER_MAX_ZOOM)
+}
 //
 // インデックス JSON 例:
 // {
@@ -604,8 +618,7 @@ struct RvIndex {
 /// RainViewer の雨雲タイル PNG を取得して RgbaImage にする。
 /// 失敗時は呼び出し側で None 扱いにして、その位置の雨雲はスキップする。
 ///
-/// RainViewer は非対応ズーム等で placeholder PNG を返すことがある。
-/// 圧縮サイズは有効な画像でも変わるため、デコード後の RGBA ピクセルで判定する。
+/// HTTP 応答を PNG としてデコードし、透明度を保持した RGBA 画像を返す。
 async fn fetch_radar_tile(client: &reqwest::Client, url: &str) -> Result<Arc<image::RgbaImage>> {
     let bytes = client
         .get(url)
@@ -619,30 +632,9 @@ async fn fetch_radar_tile(client: &reqwest::Client, url: &str) -> Result<Arc<ima
 }
 
 fn decode_rainviewer_tile(bytes: &[u8]) -> Result<image::RgbaImage> {
-    let img = image::load_from_memory(bytes)
+    Ok(image::load_from_memory(bytes)
         .context("RainViewer タイルのデコード失敗")?
-        .to_rgba8();
-    if is_rainviewer_placeholder(&img) {
-        anyhow::bail!("RainViewer placeholder tile (no radar coverage at this zoom)");
-    }
-    Ok(img)
-}
-
-/// PNG の圧縮方式やメタデータに左右されないよう、デコード後の画素を指紋化する。
-fn rgba_fingerprint(img: &image::RgbaImage) -> u64 {
-    img.as_raw().iter().fold(0xcbf29ce484222325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-    })
-}
-
-fn is_rainviewer_placeholder(img: &image::RgbaImage) -> bool {
-    // 2026-12-20 に RainViewer 公開タイルから取得した既知の応答。
-    // PNG のバイト列ではなく、デコード後の RGBA 全画素で比較する。
-    const PLACEHOLDER_FINGERPRINTS: &[u64] = &[
-        0xad447c152b03e5e6, // z=8 unsupported-zoom stub (複数座標で同一画素)
-        0x9c735bed0a722325, // z=7 の完全透過タイル
-    ];
-    img.dimensions() == (256, 256) && PLACEHOLDER_FINGERPRINTS.contains(&rgba_fingerprint(img))
+        .to_rgba8())
 }
 
 /// 背景地図の上に RainViewer 雨雲タイルをアルファ合成する。

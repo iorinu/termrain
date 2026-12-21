@@ -8,10 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- Detect known RainViewer unsupported-zoom and fully transparent tile pixel
-  patterns by decoded RGBA instead of compressed PNG size, preserving other
-  small images and their alpha transparency. A fully transparent tile does not
-  by itself distinguish no-data from clear weather.
+- Cap RainViewer tile requests at the supported maximum zoom and remove the
+  compressed-size rejection, so small and fully transparent tiles are decoded
+  normally. Skip individual failed radar tile requests while logging a
+  sanitized warning without their URLs or error details.
 
 ## [0.5.2] - 2026-12-20
 
